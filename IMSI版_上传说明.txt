@@ -1,0 +1,116 @@
+库克远房老表 —— 完整功能版
+================================================================
+（可读 IMSI / 锁定IPCC / 18PM5G 独立界面 / CarrierBundles 工具）
+
+本次新增：把 AirIPCC 的「查看目录树 / 导出到沙盒 / 清空目录」三个功能
+写进了一个独立的「工具」Tab。底部现在共 5 个 Tab：
+  配对 / 锁定IPCC / 18PM5G / 工具 / 关于
+
+────────────────────────────────────────
+D. 【本次新增】工具页：目录树 / 导出 / 清空
+────────────────────────────────────────
+在 AirIPCC 二进制里逐字确认了它私有的三个底层函数：
+  al_exploit_read_tree / al_exploit_clear_dir / al_exploit_export_wait_import
+开源底座 AirCard-iOS 没有这三个函数，我按底座已验证的 AirTraffic
+read-back 原理（canary 搬回 Media）从零实现了同功能的三个新函数，
+追加到底座 Rust 源码并重编进 XCFramework。Swift 侧用 dlsym 弱绑定调用；
+符号缺失会明确提示，绝不出现点了没反应的假按钮。
+
+工具页功能：
+  1) 查看 CarrierBundles 目录树
+     填子目录名（如 Overlay / iPhone，留空=母目录）→「读取目录树…」
+     用符号链接把设备上该目录搬回 Media，再用 AFC 递归列树展示。
+  2) 导出文件 WS20
+     导出目录到 App 沙盒 Documents/CarrierBundlesExport/子目录，
+     等待可调（默认 20 秒）后原样写回。中途可能短暂丢信号，勿锁屏。
+  3) 清空子目录 / 母目录（一键恢复默认）
+     清空前先把当前内容备份到 Documents/CarrierBundlesBackup/子目录，
+     再写入空目录覆盖，完成后重启让系统恢复默认。带二次确认弹窗。
+
+  目标路径规则：
+    载波根目录 = /var/mobile/Library/Carrier Bundles
+    填 Overlay → .../Carrier Bundles/Overlay
+    留空      → .../Carrier Bundles（母目录）
+
+【必须如实说明的限制】
+- 这套 AirTraffic「搬目录」机制与 AirIPCC 同源，但我无法本地真机验证；
+  首次云端编译若 Rust 报错，把日志发我继续修。
+- 「清空目录」走的是"注入空目录覆盖"（底座 inject 是合并语义），
+  不等同于逐文件物理删除；效果是一键恢复默认，但个别残留文件的
+  清除程度以真机为准。备份已自动做，可随时从沙盒取回。
+- 目录树读取依赖 Books 同步会话成功（需官方 Apple Books App 已安装并打开过一次），
+  这与底座写入链路的前置条件一致。
+
+────────────────────────────────────────
+A. 读取 IMSI 的原理
+────────────────────────────────────────
+1. 通过已配对隧道连 lockdownd（RSD 或 62078）。
+2. get_value(None, None) 请求整机信息字典（关键：单问 IMSI 键常返回 MissingValue）。
+3. Rust 导出 al_read_device_info，Swift dlsym 弱绑定读取 JSON。
+4. IMSI/IMSI2 自动填入，并显示 IMEI/ICCID/MCC-MNC/机型/系统版本。
+
+────────────────────────────────────────
+B. 界面：锁定IPCC 与 18PM5G 分开
+────────────────────────────────────────
+「锁定IPCC」：读本机信息 / 卡一 / 卡二 / 锁定 IPCC + 重启。
+「18PM5G」  ：读 IMSI 自动匹配 → 选运营商（全部 24 套，含完整 IMSI 前缀表）
+              → 填 IMSI → 执行 AirIPCC 同款 7 步流程 + 重启。
+
+18PM5G 的 7 步（日志逐条对应 AirIPCC）：
+  ① 建符号链接(1 IMSI+7 PLMN) ② 刷新运营商文件 ③ 建符号链接
+  ④ 同步文件20(移出→等20秒→写回) ⑤ 刷新运营商文件 ⑥ 写 plist ⑦ 完成。
+sims 为空的配置表示不限 SIM 前缀、适用所有卡，界面如实标注。
+
+────────────────────────────────────────
+C. 云端编译修复（沿用）
+────────────────────────────────────────
+- 钉死 Rust 1.88.0 + 选 Xcode 26.x，两个约束必须一起满足：
+  · 底座 vendor/idevice 用 edition="2024"（需 Rust≥1.85），且其 Cargo.lock
+    里 time 0.3.55 / time-core 0.1.9 要求 Rust≥1.88；plist 依赖 time ^0.3.47，
+    降 time 到低 MSRV 版本会破坏依赖，所以 Rust 必须 ≥1.88。
+  · Rust 1.88 用 LLVM 21，其目标文件属性 kind 102 只有新版 Apple ld 能读；
+    Xcode 16.4(Apple LLVM17) 会报 "unknown attribute kind (102)"。runner 装有
+    Xcode 26.3(Apple LLVM21)，build-rust job 已加「选 Xcode 26」步骤。
+  历程：stable(1.90)→报 attribute 102；降 1.84→报 edition2024；升 1.85→报
+  time 需 1.88；最终 1.88 + Xcode26 三个条件同时满足。
+- Verify 步骤用 strings 检测符号，避免 nm -gU 误报。
+- 本次把 Verify 扩展为同时校验 4 个符号：
+  al_read_device_info / al_exploit_read_tree /
+  al_exploit_clear_dir / al_exploit_export_wait_import，缺任一即失败，
+  不会静默降级成读不到这些功能的旧框架。
+- 修 Rust 代码编译错误 E0733：fs_ops.rs 里 afc_tree_text / afc_pull_dir
+  两个递归 async fn 必须 Box::pin 打断无限 future，已改为
+  Box::pin(afc_tree_text(...)).await / Box::pin(afc_pull_dir(...)).await。
+- 修 Rust 代码编译错误 E0597（本次云端日志新报）：snapshot Books.plist 时
+  `match a.open(...).await` 的临时值会把对 a 的借用拖到 a 释放之后。
+  已按编译器建议先把 open().await 的返回值绑定到局部变量 open_result，
+  再 match；fd/open_result 会先于 a 释放，生命周期顺序正确。
+  FFI 壳写法与底座原版逐字一致，无新增生命周期问题。
+
+────────────────────────────────────────
+【你要上传的两个文件】
+────────────────────────────────────────
+把 upload/IMSI版/ 下两个文件放进 GitHub 仓库（两个都要传，缺一不可）：
+  .github/workflows/build.yml   →  仓库 .github/workflows/（同名旧文件先删）
+  patch.tar.gz                  →  仓库根目录（和 .github 文件夹平级！）
+
+★ 报错「仓库根目录缺少 patch.tar.gz」怎么办 ★
+  这说明你只传了 build.yml，没传 patch.tar.gz，或它在你电脑上没真正
+  上传成功。去仓库主页看Files列表，根目录必须能看到 patch.tar.gz 这一个
+  文件（不是文件夹、不是解压后的 patch/、文件名一个字都不能差）。
+  新版 workflow 会自动在根目录、upload/ 子目录里找 patch.tar.gz，并在日志
+  里打印仓库根目录的真实文件列表——下次报错先看这个列表就知道传没传对。
+
+传完到 Actions 手动触发 "Build 库克远房老表 IMSI版"。
+
+【使用前提】
+1. 「配对」页完成配对（或导入有效配对文件）。
+2. LocalDevVPN 已连接，开发者模式已开启并信任本 App。
+3. 插着 SIM 卡；无卡时 lockdownd 可能不返回 IMSI，界面会警告，不编造号码。
+4. 目录树/导出功能需官方 Apple Books 安装并打开过一次（AirTraffic 会话前提）。
+5. 搞 18PM5G 时，运营商按"读出的 IMSI 是哪家就选哪家"——卡贴机以卡贴
+   伪装成的美版运营商为准（IMSI 多为 310/311 开头），不是实体卡归属。
+
+【保持不动】
+内置美版 5G 配置、国内 plist、激活码授权、图标、微信 xiaowangshumawang
+全部保留。钱包/密码主题/壁纸/捐赠/鸣谢不显示。
